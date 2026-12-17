@@ -1,0 +1,16 @@
+{
+  "name": "jusnity-notice-channel-lab",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Fictional notification channel list API for a local security training lab (127.0.0.1 only).",
+  "main": "src/server.js",
+  "scripts": {
+    "start": "node src/server.js"
+  },
+  "license": "MIT",
+  "dependencies": {
+    "pg": "8.16.3",
+    "pg-hstore": "2.3.4",
+    "sequelize": "6.37.7"
+  }
+}

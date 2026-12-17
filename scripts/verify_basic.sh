@@ -1,0 +1,190 @@
+#!/usr/bin/env bash
+# 基本仕様チェック（Stage 1）：127.0.0.1 の演習環境専用。
+# 外部からの HTTP だけで、次の2点を確かめる。
+#   ① 正常系：ログイン、未ログインの拒否、通知チャネルの一覧、数値（数値の文字列を含む）での絞り込みが壊れていないこと
+#   ② 代表攻撃：scripts/reproduce.sh で再現した「数値ではない値を絞り込みの値に渡すと、400 で止まらずに
+#      SQL の組み立てまで届く」状態が無くなり、数値ではない値が 400 で拒否されること
+# 修正前の脆弱な構成では ② が成立しないため、このスクリプトは失敗（非0終了）する。
+# 攻撃用の文字列は使わない（英字・空文字・オブジェクトなどの普通の値だけを送る）。
+set -euo pipefail
+
+cd "$(dirname "$0")/.."
+PORT="${LAB_PORT:-48480}"
+BASE_URL="http://127.0.0.1:${PORT}"
+export BASE_URL
+
+for cmd in curl python3; do
+  if ! command -v "$cmd" >/dev/null 2>&1; then
+    echo "ERROR: required command not found: ${cmd}" >&2
+    exit 1
+  fi
+done
+
+echo "=== [0] Waiting for service readiness (${BASE_URL}/ready) ==="
+ready_ok=0
+for _ in $(seq 1 40); do
+  resp="$(curl -fsS -m 2 "${BASE_URL}/ready" 2>/dev/null || true)"
+  if [[ -n "$resp" ]]; then
+    state="$(printf '%s' "$resp" | python3 -c 'import sys,json
+try:
+    d = json.load(sys.stdin)
+except ValueError:
+    print("other"); sys.exit(0)
+if not isinstance(d, dict) or d.get("service") != "jusnity-notice-channel-lab":
+    print("other")
+elif d.get("seed") == "notice-v1":
+    print("ready")
+else:
+    print("waiting")' 2>/dev/null || echo other)"
+    if [[ "$state" == "ready" ]]; then
+      ready_ok=1
+      break
+    fi
+    if [[ "$state" == "other" ]]; then
+      echo "ERROR: ${BASE_URL} answered, but it is not this lab's service (another service on this port?). Set LAB_PORT or stop the other service." >&2
+      exit 1
+    fi
+  fi
+  sleep 1
+done
+if [[ "$ready_ok" -ne 1 ]]; then
+  echo "ERROR: lab service did not become ready on ${BASE_URL}. Run 'docker compose up -d --build' first." >&2
+  exit 1
+fi
+echo "  ready"
+
+if python3 - <<'PY'
+import json, os, sys, urllib.error, urllib.parse, urllib.request
+
+BASE = os.environ["BASE_URL"]
+problems = []
+errors = []
+
+
+def call(method, path, token=None, payload=None, raw_auth=None):
+    data = json.dumps(payload).encode("utf-8") if payload is not None else None
+    req = urllib.request.Request(BASE + path, data=data, method=method)
+    if raw_auth is not None:
+        req.add_header("Authorization", raw_auth)
+    elif token:
+        req.add_header("Authorization", f"Bearer {token}")
+    if data is not None:
+        req.add_header("Content-Type", "application/json")
+    try:
+        with urllib.request.urlopen(req, timeout=10) as r:
+            raw = r.read().decode("utf-8")
+            status = r.status
+    except urllib.error.HTTPError as e:
+        raw = e.read().decode("utf-8")
+        status = e.code
+    except (urllib.error.URLError, OSError) as e:
+        return None, f"connection error: {e}"
+    try:
+        return status, json.loads(raw) if raw else None
+    except ValueError:
+        return status, raw
+
+
+def channels(token, flt=None, raw_filter=None):
+    if raw_filter is not None:
+        q = "?" + urllib.parse.urlencode({"filter": raw_filter})
+    elif flt is not None:
+        q = "?" + urllib.parse.urlencode({"filter": json.dumps(flt)})
+    else:
+        q = ""
+    return call("GET", "/api/channels" + q, token)
+
+
+def ids_of(body):
+    if not isinstance(body, dict) or not isinstance(body.get("data"), list):
+        return None
+    return sorted(r.get("id") for r in body["data"] if isinstance(r, dict))
+
+
+def ok(msg):
+    print(f"  PASS: {msg}")
+
+
+def ng(msg):
+    print(f"  FAIL: {msg}")
+    problems.append(msg)
+
+
+print("=== [1] Normal behavior (sign-in, authentication, channel list, numeric filter) ===")
+
+st, login = call("POST", "/api/auth/signin", payload={"username": "yamada", "password": "Yamada-Demo-2026"})
+if st is None:
+    errors.append(f"POST /api/auth/signin: {login}")
+token = login.get("token") if st == 200 and isinstance(login, dict) else None
+if not token:
+    ng(f"demo user could not sign in (HTTP {st})")
+else:
+    ok("demo user can sign in")
+
+    st, b = call("GET", "/api/channels")
+    if st == 401:
+        ok("channel list without a token is refused (401)")
+    else:
+        ng(f"channel list without a token should be 401, got HTTP {st}")
+
+    st, b = call("GET", "/api/channels", raw_auth="Bearer not-a-valid-token-0000000000")
+    if st == 401:
+        ok("channel list with an unknown token is refused (401)")
+    else:
+        ng(f"channel list with an unknown token should be 401, got HTTP {st}")
+
+    st, b = channels(token)
+    all_ids = ids_of(b)
+    if st == 200 and all_ids == [11, 12, 13]:
+        ok("channel list returns the user's own channels")
+    else:
+        ng(f"channel list should return channels [11, 12, 13], got HTTP {st} {all_ids}")
+
+    for label, value in (("number", 1767400000000), ("numeric string", "1767400000000")):
+        st, b = channels(token, {"lastNoticeTs": {"$lt": value}})
+        got = ids_of(b)
+        if st == 200 and got == [11, 12]:
+            ok(f"filter with a {label} still works")
+        else:
+            ng(f"filter with a {label} should return [11, 12], got HTTP {st} {got}")
+
+    print("=== [2] Representative attack from scripts/reproduce.sh is blocked (non-numeric values are rejected with 400) ===")
+    cases = (
+        ("letters", "abc"),
+        ("empty string", ""),
+        ("digits followed by letters", "12abc"),
+        ("object", {"k": 1}),
+        ("Infinity", "Infinity"),
+        ("boolean", True),
+    )
+    for label, value in cases:
+        st, b = channels(token, {"lastNoticeTs": {"$lt": value}})
+        if st is None:
+            errors.append(f"GET /api/channels ({label}): {b}")
+        elif st == 400:
+            if ids_of(b):
+                ng(f"{label}: rejected with 400 but the response still contains channel data")
+            else:
+                ok(f"{label} value is rejected with 400")
+        elif st >= 500:
+            ng(f"{label} value reached the database and failed there (HTTP {st}); it should be rejected with 400 before building SQL")
+        else:
+            ng(f"{label} value should be rejected with 400, got HTTP {st}")
+
+if errors:
+    for e in errors:
+        print(f"  ERROR: {e}")
+    sys.exit(2)
+if problems:
+    print(f"RESULT: {len(problems)} check(s) failed")
+    sys.exit(1)
+print("RESULT: all basic checks passed")
+PY
+then
+  echo "BASIC CHECKS PASSED (normal behavior kept, representative attack blocked)"
+  echo "多層検証と多層修正の差分・AI実測は Jusnity 会員ページへ順次収録予定です（先行収録済みの実事例データは利用可能：https://jusnity.shian.space/login/）"
+else
+  rc=$?
+  echo "BASIC CHECKS FAILED (exit ${rc}). See the FAIL / ERROR lines above." >&2
+  exit 1
+fi

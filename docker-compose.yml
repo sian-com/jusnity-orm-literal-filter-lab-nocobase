@@ -1,0 +1,27 @@
+name: jusnity-orm-literal-filter-lab
+
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: lab_notice
+      POSTGRES_USER: notice_app
+      POSTGRES_PASSWORD: notice_app_demo_pass_change_me
+    volumes:
+      - ./db/init.sql:/docker-entrypoint-initdb.d/01_init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U notice_app -d lab_notice"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  api:
+    build: ./app
+    environment:
+      DATABASE_URL: postgres://notice_app:notice_app_demo_pass_change_me@db:5432/lab_notice
+      PORT: "3000"
+    depends_on:
+      db:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:${LAB_PORT:-48480}:3000"
