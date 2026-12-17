@@ -2,13 +2,15 @@
 # 脆弱な main ブランチで、4つの観点の欠陥（境界の欠如）が実際にあることを確かめる（127.0.0.1 の演習環境専用）。
 # 攻撃用の文字列は使わない。数値ではない普通の値（英字・空文字・オブジェクトなど）を送り、
 # 「400 で止まらずに SQL の組み立てまで届くか」と、設定・権限・コードの状態だけを判定する。
+# 検査の前に、127.0.0.1:${LAB_PORT} で応えているのが、このディレクトリの Compose プロジェクトのコンテナであることを確かめる
+# （同じポートで別のディレクトリの同じラボ〈修正を当てた複製など〉が動いていると、HTTP はそちらへ届き、DB の問い合わせとログはこちらを読むため、結果が食い違う）。
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
 PORT="${LAB_PORT:-48480}"
 BASE_URL="http://127.0.0.1:${PORT}"
 RUN_ID="$(date +%s)${RANDOM}"
-export BASE_URL RUN_ID
+export BASE_URL PORT RUN_ID
 
 for cmd in curl python3 docker grep; do
   if ! command -v "$cmd" >/dev/null 2>&1; then
@@ -20,6 +22,39 @@ done
 # DB の管理者（コンテナの POSTGRES_USER）で読み取りの問い合わせを1つ実行する
 psql_admin() {
   docker compose exec -T db sh -c 'exec psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -t -A -F "|" -c "$1"' _ "$1"
+}
+
+# このディレクトリの Compose プロジェクトの動いているコンテナが、127.0.0.1:${PORT} を公開しているかを確かめる
+# （プロジェクト名は docker compose config から読み、そのラベルを持つ動いているコンテナの公開ポートを調べる）
+check_port_owner() {
+  local project ids
+  project="$(docker compose config --format json 2>/dev/null | python3 -c 'import json, sys
+print(json.load(sys.stdin).get("name", ""))' 2>/dev/null || true)"
+  if [[ -z "$project" ]]; then
+    echo "ERROR: could not read the Compose project name of this directory (docker compose config failed)." >&2
+    return 1
+  fi
+  ids="$(docker container ls -q --no-trunc --filter "label=com.docker.compose.project=${project}" --filter status=running 2>/dev/null || true)"
+  # shellcheck disable=SC2086
+  if [[ -n "$ids" ]] && docker container inspect -f '{{json .NetworkSettings.Ports}}' $ids 2>/dev/null | python3 -c 'import json, os, sys
+port = os.environ["PORT"]
+for line in sys.stdin:
+    try:
+        ports = json.loads(line) or {}
+    except ValueError:
+        continue
+    for bindings in ports.values():
+        for b in bindings or []:
+            if b.get("HostIp") == "127.0.0.1" and str(b.get("HostPort")) == port:
+                sys.exit(0)
+sys.exit(1)'; then
+    return 0
+  fi
+  echo "ERROR: ${BASE_URL} is not served by a running container of this directory's Compose project (${project})." >&2
+  echo "       Another stack (for example another copy of this lab in a different directory) may be using port ${PORT}," >&2
+  echo "       or 'docker compose up -d --build' failed here. Stop the other stack ('docker compose down -v' in its directory)" >&2
+  echo "       or set another LAB_PORT, then run 'docker compose up -d --build' in this directory again." >&2
+  return 1
 }
 
 echo "=== [0] Waiting for service readiness (${BASE_URL}/ready) ==="
@@ -34,6 +69,9 @@ for _ in $(seq 1 40); do
 done
 if [[ "$ready_ok" -ne 1 ]]; then
   echo "ERROR: jusnity-notice-channel-lab did not become ready on ${BASE_URL} (another service on this port?)" >&2
+  exit 1
+fi
+if ! check_port_owner; then
   exit 1
 fi
 
@@ -136,9 +174,9 @@ if [[ -z "$roles" ]]; then
   exit 1
 fi
 if ! printf '%s\n' "$roles" | grep -qE '^[^,]+,true,true$'; then
-  echo "FAIL: expected the application role to be a superuser with pg_execute_server_program, got '${roles}'" >&2
+  echo "FAIL: expected the application role to be a superuser (pg_has_role(..., 'pg_execute_server_program', 'MEMBER') is then true), got '${roles}'" >&2
   exit 1
 fi
-echo "REPRODUCED Layer 3: application role (name,rolsuper,pg_execute_server_program) = ${roles}"
+echo "REPRODUCED Layer 3: application role (name,rolsuper,pg_has_role pg_execute_server_program) = ${roles}"
 
 echo "ALL VULNERABILITY REPRODUCTION CHECKS PASSED"

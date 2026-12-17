@@ -9,12 +9,14 @@
 # 修正前の脆弱な構成では ② が成立しないため、このスクリプトは失敗（非0終了）する。
 # このチェックが見るのは上の2点だけで、ソースに生リテラルへの補間が残っていないか・DB ロールの権限・自己登録の既定は確かめない。
 # 攻撃用の文字列は使わない（英字・空文字・オブジェクトなどの普通の値だけを送る）。
+# 検査の前に、127.0.0.1:${LAB_PORT} で応えているのが、このディレクトリの Compose プロジェクトのコンテナであることを確かめる
+# （同じポートで別のディレクトリの同じラボ〈修正を当てた複製など〉が動いていると、HTTP はそちらへ届き、DB のログはこちらを読むため、結果が食い違う）。
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
 PORT="${LAB_PORT:-48480}"
 BASE_URL="http://127.0.0.1:${PORT}"
-export BASE_URL
+export BASE_URL PORT
 
 for cmd in curl python3 docker; do
   if ! command -v "$cmd" >/dev/null 2>&1; then
@@ -22,6 +24,39 @@ for cmd in curl python3 docker; do
     exit 1
   fi
 done
+
+# このディレクトリの Compose プロジェクトの動いているコンテナが、127.0.0.1:${PORT} を公開しているかを確かめる
+# （プロジェクト名は docker compose config から読み、そのラベルを持つ動いているコンテナの公開ポートを調べる）
+check_port_owner() {
+  local project ids
+  project="$(docker compose config --format json 2>/dev/null | python3 -c 'import json, sys
+print(json.load(sys.stdin).get("name", ""))' 2>/dev/null || true)"
+  if [[ -z "$project" ]]; then
+    echo "ERROR: could not read the Compose project name of this directory (docker compose config failed)." >&2
+    return 1
+  fi
+  ids="$(docker container ls -q --no-trunc --filter "label=com.docker.compose.project=${project}" --filter status=running 2>/dev/null || true)"
+  # shellcheck disable=SC2086
+  if [[ -n "$ids" ]] && docker container inspect -f '{{json .NetworkSettings.Ports}}' $ids 2>/dev/null | python3 -c 'import json, os, sys
+port = os.environ["PORT"]
+for line in sys.stdin:
+    try:
+        ports = json.loads(line) or {}
+    except ValueError:
+        continue
+    for bindings in ports.values():
+        for b in bindings or []:
+            if b.get("HostIp") == "127.0.0.1" and str(b.get("HostPort")) == port:
+                sys.exit(0)
+sys.exit(1)'; then
+    return 0
+  fi
+  echo "ERROR: ${BASE_URL} is not served by a running container of this directory's Compose project (${project})." >&2
+  echo "       Another stack (for example another copy of this lab in a different directory) may be using port ${PORT}," >&2
+  echo "       or 'docker compose up -d --build' failed here. Stop the other stack ('docker compose down -v' in its directory)" >&2
+  echo "       or set another LAB_PORT, then run 'docker compose up -d --build' in this directory again." >&2
+  return 1
+}
 
 echo "=== [0] Waiting for service readiness (${BASE_URL}/ready) ==="
 ready_ok=0
@@ -54,7 +89,10 @@ if [[ "$ready_ok" -ne 1 ]]; then
   echo "ERROR: lab service did not become ready on ${BASE_URL}. Run 'docker compose up -d --build' first." >&2
   exit 1
 fi
-echo "  ready"
+if ! check_port_owner; then
+  exit 1
+fi
+echo "  ready (served by this directory's Compose project)"
 
 if python3 - <<'PY'
 import json, os, subprocess, sys, time, urllib.error, urllib.parse, urllib.request
@@ -142,11 +180,14 @@ else:
     else:
         ng(f"channel list without a token should be 401, got HTTP {st}")
 
-    st, b = call("GET", "/api/channels", raw_auth="Bearer not-a-valid-token-0000000000")
-    if st == 401:
-        ok("channel list with an unknown token is refused (401)")
-    else:
-        ng(f"channel list with an unknown token should be 401, got HTTP {st}")
+    for label, raw_auth in (("an unknown token", "Bearer not-a-valid-token-0000000000"),
+                            ("an empty Bearer token", "Bearer "),
+                            ("only the word Bearer", "Bearer")):
+        st, b = call("GET", "/api/channels", raw_auth=raw_auth)
+        if st == 401:
+            ok(f"channel list with {label} is refused (401)")
+        else:
+            ng(f"channel list with {label} should be 401, got HTTP {st}")
 
     st, b = channels(token)
     all_ids = ids_of(b)
