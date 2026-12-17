@@ -1,4 +1,4 @@
-name: jusnity-orm-literal-filter-lab
+name: jusnity-orm-literal-filter-lab-main
 
 services:
   db:

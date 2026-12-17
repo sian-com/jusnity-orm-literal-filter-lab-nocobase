@@ -128,8 +128,9 @@ echo "REPRODUCED Layer 2: the comparison value is spliced into the SQL text with
 
 echo "=== [4] Layer 3: the application connects with a superuser role ==="
 # アプリの接続を作るために API を1回呼び、そのアプリの接続（ネットワーク経由のもの）のロールを調べる
+# DB コンテナ内のループバック（ヘルスチェックの pg_isready -h 127.0.0.1 など）からの接続は、アプリの接続ではないので除く
 curl -fsS -m 5 -o /dev/null "${BASE_URL}/ready" || true
-roles="$(psql_admin "SELECT DISTINCT r.rolname || ',' || r.rolsuper || ',' || pg_has_role(r.oid, 'pg_execute_server_program', 'MEMBER') FROM pg_stat_activity a JOIN pg_roles r ON r.rolname = a.usename WHERE a.datname = current_database() AND a.client_addr IS NOT NULL AND a.backend_type = 'client backend';")"
+roles="$(psql_admin "SELECT DISTINCT r.rolname || ',' || r.rolsuper || ',' || pg_has_role(r.oid, 'pg_execute_server_program', 'MEMBER') FROM pg_stat_activity a JOIN pg_roles r ON r.rolname = a.usename WHERE a.datname = current_database() AND a.client_addr IS NOT NULL AND a.backend_type = 'client backend' AND NOT (a.client_addr <<= inet '127.0.0.0/8' OR a.client_addr <<= inet '::1/128');")"
 if [[ -z "$roles" ]]; then
   echo "FAIL: no application connection found in pg_stat_activity" >&2
   exit 1

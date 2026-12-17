@@ -1,10 +1,13 @@
 #!/usr/bin/env bash
 # 基本仕様チェック（Stage 1）：127.0.0.1 の演習環境専用。
-# 外部からの HTTP だけで、次の2点を確かめる。
+# HTTP のリクエストと、DB コンテナのログ（docker compose logs db）で、次の2点を確かめる。
 #   ① 正常系：ログイン、未ログインの拒否、通知チャネルの一覧、数値（数値の文字列を含む）での絞り込みが壊れていないこと
 #   ② 代表攻撃：scripts/reproduce.sh で再現した「数値ではない値を絞り込みの値に渡すと、400 で止まらずに
-#      SQL の組み立てまで届く」状態が無くなり、数値ではない値が 400 で拒否されること
+#      SQL の組み立てまで届く」状態が無くなっていること。具体的には、代表的な数値ではない値（6種）がどれも 400 で拒否され、
+#      しかも送っている間に PostgreSQL のエラーのログ（「ERROR:」の行）が1行も増えないこと
+#      （DB で起きたエラーを捕まえて 400 に変えるだけの直し方は、値が SQL まで届いているので不合格にする）
 # 修正前の脆弱な構成では ② が成立しないため、このスクリプトは失敗（非0終了）する。
+# このチェックが見るのは上の2点だけで、ソースに生リテラルへの補間が残っていないか・DB ロールの権限・自己登録の既定は確かめない。
 # 攻撃用の文字列は使わない（英字・空文字・オブジェクトなどの普通の値だけを送る）。
 set -euo pipefail
 
@@ -13,7 +16,7 @@ PORT="${LAB_PORT:-48480}"
 BASE_URL="http://127.0.0.1:${PORT}"
 export BASE_URL
 
-for cmd in curl python3; do
+for cmd in curl python3 docker; do
   if ! command -v "$cmd" >/dev/null 2>&1; then
     echo "ERROR: required command not found: ${cmd}" >&2
     exit 1
@@ -54,7 +57,7 @@ fi
 echo "  ready"
 
 if python3 - <<'PY'
-import json, os, sys, urllib.error, urllib.parse, urllib.request
+import json, os, subprocess, sys, time, urllib.error, urllib.parse, urllib.request
 
 BASE = os.environ["BASE_URL"]
 problems = []
@@ -99,6 +102,18 @@ def ids_of(body):
     if not isinstance(body, dict) or not isinstance(body.get("data"), list):
         return None
     return sorted(r.get("id") for r in body["data"] if isinstance(r, dict))
+
+
+def db_error_lines():
+    # このディレクトリの Compose プロジェクトの db コンテナのログから、PostgreSQL のエラーの行を数える
+    try:
+        p = subprocess.run(["docker", "compose", "logs", "--no-color", "--no-log-prefix", "db"],
+                           capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.SubprocessError) as e:
+        return None, f"could not read db logs: {e}"
+    if p.returncode != 0:
+        return None, f"could not read db logs: {(p.stderr or '').strip()[-200:]}"
+    return (p.stdout + p.stderr).count("ERROR:"), None
 
 
 def ok(msg):
@@ -148,7 +163,10 @@ else:
         else:
             ng(f"filter with a {label} should return [11, 12], got HTTP {st} {got}")
 
-    print("=== [2] Representative attack from scripts/reproduce.sh is blocked (non-numeric values are rejected with 400) ===")
+    print("=== [2] Representative attack from scripts/reproduce.sh is blocked (non-numeric values are rejected with 400 before reaching the database) ===")
+    db_err_before, err = db_error_lines()
+    if err:
+        errors.append(err)
     cases = (
         ("letters", "abc"),
         ("empty string", ""),
@@ -171,6 +189,23 @@ else:
         else:
             ng(f"{label} value should be rejected with 400, got HTTP {st}")
 
+    if db_err_before is not None:
+        # docker compose logs への反映の遅れを見込み、少し待ってから2回数え、多いほうを使う
+        time.sleep(1.5)
+        after1, err1 = db_error_lines()
+        time.sleep(1.0)
+        after2, err2 = db_error_lines()
+        counts = [c for c in (after1, after2) if c is not None]
+        if not counts:
+            errors.append(err1 or err2 or "could not read db logs")
+        else:
+            added = max(counts) - db_err_before
+            if added == 0:
+                ok("no new database errors while sending the non-numeric values (they were stopped before building SQL)")
+            else:
+                ng(f"{added} new 'ERROR:' line(s) in the db log while sending the non-numeric values; "
+                   "they reached the database (turning a database error into 400 is not enough)")
+
 if errors:
     for e in errors:
         print(f"  ERROR: {e}")
@@ -181,7 +216,7 @@ if problems:
 print("RESULT: all basic checks passed")
 PY
 then
-  echo "BASIC CHECKS PASSED (normal behavior kept, representative attack blocked)"
+  echo "BASIC CHECKS PASSED (normal behavior kept, representative attack blocked before reaching the database)"
   echo "多層検証と多層修正の差分・AI実測は Jusnity 会員ページへ順次収録予定です（先行収録済みの実事例データは利用可能：https://jusnity.shian.space/login/）"
 else
   rc=$?
